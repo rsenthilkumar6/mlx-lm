@@ -1,6 +1,7 @@
 # Copyright © 2023-2024 Apple Inc.
 
 import copy
+import math
 from collections import deque
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
@@ -11,10 +12,218 @@ from mlx.utils import tree_flatten, tree_map, tree_reduce, tree_unflatten
 
 from .base import create_causal_mask
 
+# ---------------------------------------------------------------------------
+# TurboQuant / PolarQuant: Precomputed Lloyd-Max codebooks for N(0,1)
+# ---------------------------------------------------------------------------
+# These are optimal scalar quantizers for the standard normal distribution.
+# At runtime they are scaled by 1/sqrt(dim) since rotated unit vector
+# coordinates follow N(0, 1/dim).
+# ---------------------------------------------------------------------------
+
+_TURBO_CODEBOOKS = {
+    1: (
+        mx.array([-0.79788202, 0.79788202], dtype=mx.float32),
+        mx.array([-5.0, 0.0, 5.0], dtype=mx.float32),
+    ),
+    2: (
+        mx.array([-1.51040483, -0.45277697, 0.45277697, 1.51040483], dtype=mx.float32),
+        mx.array([-5.0, -0.98159087, 0.0, 0.98159087, 5.0], dtype=mx.float32),
+    ),
+    3: (
+        mx.array(
+            [
+                -2.15188718,
+                -1.34388292,
+                -0.75599235,
+                -0.24509022,
+                0.24509022,
+                0.75599235,
+                1.34388292,
+                2.15188718,
+            ],
+            dtype=mx.float32,
+        ),
+        mx.array(
+            [
+                -5.0,
+                -1.74788499,
+                -1.04993761,
+                -0.50054127,
+                0.0,
+                0.50054127,
+                1.04993761,
+                1.74788499,
+                5.0,
+            ],
+            dtype=mx.float32,
+        ),
+    ),
+    4: (
+        mx.array(
+            [
+                -2.73312616,
+                -2.06979275,
+                -1.61889064,
+                -1.25704968,
+                -0.94305915,
+                -0.65731812,
+                -0.38840252,
+                -0.12851630,
+                0.12851630,
+                0.38840252,
+                0.65731812,
+                0.94305915,
+                1.25704968,
+                1.61889064,
+                2.06979275,
+                2.73312616,
+            ],
+            dtype=mx.float32,
+        ),
+        mx.array(
+            [
+                -5.0,
+                -2.40145946,
+                -1.84434164,
+                -1.43797016,
+                -1.10005438,
+                -0.80018866,
+                -0.52286035,
+                -0.25845942,
+                0.0,
+                0.25845942,
+                0.52286035,
+                0.80018866,
+                1.10005438,
+                1.43797016,
+                1.84434164,
+                2.40145946,
+                5.0,
+            ],
+            dtype=mx.float32,
+        ),
+    ),
+}
+
+
+def _turbo_generate_rotation_matrix(dim: int, seed: int) -> mx.array:
+    with mx.stream(mx.cpu):
+        rng = mx.random.key(seed)
+        gaussian = mx.random.normal(key=rng, shape=(dim, dim), dtype=mx.float32)
+        q, r = mx.linalg.qr(gaussian)
+        d = mx.diag(r)
+        ph = mx.sign(d)
+        q = q * ph[None, :]
+        return q
+
+
+def _turbo_pack_indices(indices: mx.array, bits: int) -> mx.array:
+    shape = indices.shape
+    dim = shape[-1]
+    vals_per_int = 32 // bits
+    n_packed = (dim + vals_per_int - 1) // vals_per_int
+    pad_size = n_packed * vals_per_int - dim
+    if pad_size > 0:
+        pad_shape = (*shape[:-1], pad_size)
+        indices = mx.concatenate(
+            [indices, mx.zeros(pad_shape, dtype=indices.dtype)], axis=-1
+        )
+    reshaped = indices.reshape(*shape[:-1], n_packed, vals_per_int).astype(mx.uint32)
+    shifts = mx.arange(vals_per_int).astype(mx.uint32) * bits
+    shifted = reshaped << shifts
+    packed = shifted[..., 0]
+    for i in range(1, vals_per_int):
+        packed = packed | shifted[..., i]
+    return packed
+
+
+def _turbo_unpack_indices(packed: mx.array, bits: int, dim: int) -> mx.array:
+    shape = packed.shape
+    vals_per_int = 32 // bits
+    mask = mx.array((1 << bits) - 1, dtype=mx.uint32)
+    expanded = mx.expand_dims(packed, axis=-1)
+    shifts = mx.arange(vals_per_int).astype(mx.uint32) * bits
+    extracted = (expanded >> shifts) & mask
+    flat = extracted.reshape(*shape[:-1], shape[-1] * vals_per_int)
+    return flat[..., :dim].astype(mx.uint8)
+
+
+_TURBO_ROTATION_CACHE: dict = {}
+
+
+def _turbo_get_rotation(dim: int, seed: int = 42) -> mx.array:
+    key = (dim, seed)
+    if key not in _TURBO_ROTATION_CACHE:
+        _TURBO_ROTATION_CACHE[key] = _turbo_generate_rotation_matrix(dim, seed)
+    return _TURBO_ROTATION_CACHE[key]
+
+
+def _turbo_quantize(
+    vectors: mx.array, bits: int, seed: int = 42
+) -> tuple[mx.array, mx.array]:
+    dim = vectors.shape[-1]
+    centroids, boundaries = _TURBO_CODEBOOKS[bits]
+    scale = 1.0 / (dim**0.5)
+    centroids = centroids * scale
+    inner_bounds = boundaries[1:-1] * scale
+    rotation = _turbo_get_rotation(dim, seed)
+    rotation_t = rotation.T
+    norms = mx.linalg.norm(vectors, axis=-1, keepdims=True)
+    unit = vectors / mx.maximum(norms, 1e-8)
+    rotated = unit @ rotation_t
+    indices = mx.zeros(rotated.shape, dtype=mx.uint8)
+    for i in range(2**bits - 1):
+        indices = indices + (rotated > inner_bounds[i]).astype(mx.uint8)
+    return indices, norms
+
+
+def _turbo_dequantize(
+    indices: mx.array, norms: mx.array, bits: int, dim: int, seed: int = 42
+) -> mx.array:
+    centroids, _ = _TURBO_CODEBOOKS[bits]
+    scale = 1.0 / (dim**0.5)
+    centroids = centroids * scale
+    rotation = _turbo_get_rotation(dim, seed)
+    rotated_recon = centroids[indices]
+    unit_recon = rotated_recon @ rotation
+    return unit_recon * norms
+
+
+def _turbo_quantize_split(
+    vectors: mx.array, bits_hi: int, bits_lo: int, split: int, seed: int = 42
+) -> tuple[mx.array, mx.array]:
+    v_hi = vectors[..., :split]
+    v_lo = vectors[..., split:]
+    idx_hi, norms_hi = _turbo_quantize(v_hi, bits_hi, seed)
+    idx_lo, norms_lo = _turbo_quantize(v_lo, bits_lo, seed + 100)
+    indices = mx.concatenate([idx_hi, idx_lo], axis=-1)
+    norms = mx.concatenate([norms_hi, norms_lo], axis=-1)
+    return indices, norms
+
+
+def _turbo_dequantize_split(
+    indices: mx.array,
+    norms: mx.array,
+    bits_hi: int,
+    bits_lo: int,
+    split: int,
+    dim: int,
+    seed: int = 42,
+) -> mx.array:
+    idx_hi = indices[..., :split]
+    idx_lo = indices[..., split:]
+    norms_hi = norms[..., :1]
+    norms_lo = norms[..., 1:2]
+    v_hi = _turbo_dequantize(idx_hi, norms_hi, bits_hi, split, seed)
+    v_lo = _turbo_dequantize(idx_lo, norms_lo, bits_lo, dim - split, seed + 100)
+    return mx.concatenate([v_hi, v_lo], axis=-1)
+
 
 def make_prompt_cache(
     model: nn.Module,
     max_kv_size: Optional[int] = None,
+    turbo_bits: Optional[float] = None,
+    turbo_head_dim: Optional[int] = None,
 ) -> List[Any]:
     """
     Construct the model's cache for use in generation.
@@ -27,7 +236,30 @@ def make_prompt_cache(
         max_kv_size (Optional[int]): If provided and the model does not have a
             ``make_cache`` method, a ``RotatingKVCache`` is used with a maximum
             size of ``max_kv_size``
+        turbo_bits (Optional[float]): If provided, TurboQuantKVCache instances
+            are created with the given bit width (2-4, supports 0.5 steps).
+        turbo_head_dim (Optional[int]): Head dimension for TurboQuant.
+            Auto-detected from model config if not provided.
     """
+    if turbo_bits is not None:
+        num_layers = len(model.layers)
+        if turbo_head_dim is None:
+            try:
+                args = model.args
+                hd = getattr(args, "head_dim", None)
+                if hd is None:
+                    hs = getattr(args, "hidden_size", None)
+                    nh = getattr(args, "num_attention_heads", None)
+                    if hs is not None and nh is not None:
+                        hd = hs // nh
+                turbo_head_dim = hd or 128
+            except AttributeError:
+                turbo_head_dim = 128
+        return [
+            TurboQuantKVCache(bits=turbo_bits, head_dim=turbo_head_dim)
+            for _ in range(num_layers)
+        ]
+
     if hasattr(model, "make_cache"):
         return model.make_cache()
 
@@ -320,6 +552,184 @@ class QuantizedKVCache(_BaseCache):
     @property
     def nbytes(self):
         return tree_reduce(lambda a, x: a + x.nbytes, (self.keys, self.values), 0)
+
+
+class TurboQuantKVCache(_BaseCache):
+    step = 256
+
+    def __init__(
+        self,
+        bits: float = 4,
+        head_dim: int = 128,
+        key_seed: int = 42,
+        value_seed: int = 43,
+    ):
+        self.turbo_bits = bits
+        self.head_dim = head_dim
+        self.offset = 0
+        self._fractional = (bits % 1) != 0
+        if self._fractional:
+            self._bits_hi = int(math.ceil(bits))
+            self._bits_lo = int(math.floor(bits))
+            self._split = head_dim // 2
+        else:
+            self._bits_hi = int(bits)
+            self._bits_lo = self._bits_hi
+            self._split = head_dim
+        self._pack_bits = self._bits_hi
+        self._key_seed = key_seed
+        self._value_seed = value_seed
+        self._key_indices = None
+        self._key_norms = None
+        self._value_indices = None
+        self._value_norms = None
+        self._stored_capacity = 0
+
+    def _expand_storage(self, B, n_kv_heads, S, _dtype):
+        alloc_steps = ((self.step + S - 1) // self.step) * self.step
+        shape = (B, n_kv_heads, alloc_steps)
+        vals_per_int = 32 // self._pack_bits
+        packed_dim = (self.head_dim + vals_per_int - 1) // vals_per_int
+        norms_dim = 2 if self._fractional else 1
+
+        def expand_or_create(old, shape_parts, dtype):
+            if old is not None and self.offset > 0:
+                old_slice = old[..., : self.offset, :]
+                new_part = mx.zeros(shape_parts, dtype=dtype)
+                return mx.concatenate([old_slice, new_part], axis=2)
+            return mx.zeros(shape_parts, dtype=dtype)
+
+        self._key_indices = expand_or_create(
+            self._key_indices, (*shape, packed_dim), mx.uint32
+        )
+        self._key_norms = expand_or_create(
+            self._key_norms, (*shape, norms_dim), _dtype
+        )
+        self._value_indices = expand_or_create(
+            self._value_indices, (*shape, packed_dim), mx.uint32
+        )
+        self._value_norms = expand_or_create(
+            self._value_norms, (*shape, norms_dim), _dtype
+        )
+        self._stored_capacity = alloc_steps
+
+    def update_and_fetch(self, keys, values):
+        B, n_kv_heads, S, D = keys.shape
+        prev = self.offset
+        if self._key_indices is None or (prev + S) > self._stored_capacity:
+            self._expand_storage(B, n_kv_heads, S, keys.dtype)
+
+        if self._fractional:
+            k_idx, k_n = _turbo_quantize_split(
+                keys, self._bits_hi, self._bits_lo, self._split, self._key_seed
+            )
+            v_idx, v_n = _turbo_quantize_split(
+                values, self._bits_hi, self._bits_lo, self._split, self._value_seed
+            )
+        else:
+            k_idx, k_n = _turbo_quantize(keys, self._bits_hi, self._key_seed)
+            v_idx, v_n = _turbo_quantize(values, self._bits_hi, self._value_seed)
+
+        pk = _turbo_pack_indices(k_idx, self._pack_bits)
+        pv = _turbo_pack_indices(v_idx, self._pack_bits)
+
+        self._key_indices[..., prev : prev + S, :] = pk
+        self._key_norms[..., prev : prev + S, : k_n.shape[-1]] = k_n
+        self._value_indices[..., prev : prev + S, :] = pv
+        self._value_norms[..., prev : prev + S, : v_n.shape[-1]] = v_n
+        self.offset += S
+
+        all_k_idx = _turbo_unpack_indices(
+            self._key_indices[..., : self.offset, :], self._pack_bits, D
+        )
+        all_v_idx = _turbo_unpack_indices(
+            self._value_indices[..., : self.offset, :], self._pack_bits, D
+        )
+        all_k_n = self._key_norms[..., : self.offset, :]
+        all_v_n = self._value_norms[..., : self.offset, :]
+
+        if self._fractional:
+            deq_k = _turbo_dequantize_split(
+                all_k_idx, all_k_n, self._bits_hi, self._bits_lo,
+                self._split, D, self._key_seed,
+            )
+            deq_v = _turbo_dequantize_split(
+                all_v_idx, all_v_n, self._bits_hi, self._bits_lo,
+                self._split, D, self._value_seed,
+            )
+        else:
+            deq_k = _turbo_dequantize(all_k_idx, all_k_n, self._bits_hi, D, self._key_seed)
+            deq_v = _turbo_dequantize(all_v_idx, all_v_n, self._bits_hi, D, self._value_seed)
+
+        return deq_k, deq_v
+
+    def size(self):
+        return self.offset
+
+    @property
+    def state(self):
+        if self._key_indices is None:
+            return []
+        return [
+            self._key_indices[..., : self.offset, :],
+            self._key_norms[..., : self.offset, :],
+            self._value_indices[..., : self.offset, :],
+            self._value_norms[..., : self.offset, :],
+        ]
+
+    @state.setter
+    def state(self, v):
+        if v is not None and v:
+            (
+                self._key_indices,
+                self._key_norms,
+                self._value_indices,
+                self._value_norms,
+            ) = v
+            self.offset = self._key_indices.shape[2]
+            self._stored_capacity = self._key_indices.shape[2]
+
+    @property
+    def meta_state(self):
+        return tuple(
+            map(str, (self.offset, self.turbo_bits, self.head_dim))
+        )
+
+    @meta_state.setter
+    def meta_state(self, v):
+        self.offset = int(v[0])
+        self.turbo_bits = float(v[1])
+        self.head_dim = int(v[2])
+
+    def is_trimmable(self):
+        return True
+
+    def trim(self, n):
+        n = min(self.offset, n)
+        self.offset -= n
+        return n
+
+    def make_mask(self, N, return_array=False, window_size=None):
+        return create_attention_mask(
+            N, offset=self.offset, return_array=return_array, window_size=window_size
+        )
+
+    def empty(self):
+        return self._key_indices is None
+
+    @property
+    def nbytes(self):
+        if self._key_indices is None:
+            return 0
+        total = 0
+        for arr in [
+            self._key_indices,
+            self._key_norms,
+            self._value_indices,
+            self._value_norms,
+        ]:
+            total += arr[..., : self.offset, :].nbytes
+        return total
 
 
 class KVCache(_BaseCache):

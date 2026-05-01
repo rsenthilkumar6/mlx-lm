@@ -36,6 +36,7 @@ from .models.cache import (
     QuantizedKVCache,
     RotatingKVCache,
     TokenBuffer,
+    TurboQuantKVCache,
     load_prompt_cache,
 )
 from .sample_utils import make_sampler
@@ -174,6 +175,14 @@ def setup_arg_parser():
         "--max-kv-size",
         type=int,
         help="Set the maximum key-value cache size",
+        default=None,
+    )
+    parser.add_argument(
+        "--turbo-bits",
+        type=float,
+        help="Bits per coordinate for TurboQuant KV cache compression "
+        "(2-4, supports 0.5 steps like 2.5, 3.5). "
+        "When set, TurboQuantKVCache is used instead of the default.",
         default=None,
     )
     parser.add_argument(
@@ -317,6 +326,7 @@ def generate_step(
     kv_bits: Optional[int] = None,
     kv_group_size: int = 64,
     quantized_kv_start: int = 0,
+    turbo_bits: Optional[float] = None,
     prompt_progress_callback: Optional[Callable[[int, int], None]] = None,
     input_embeddings: Optional[mx.array] = None,
 ) -> Generator[Tuple[mx.array, mx.array], None, None]:
@@ -369,10 +379,28 @@ def generate_step(
 
     # Create the KV cache for generation
     if prompt_cache is None:
-        prompt_cache = cache.make_prompt_cache(
-            model,
-            max_kv_size=max_kv_size,
-        )
+        if turbo_bits is not None:
+            num_layers = len(model.layers)
+            try:
+                args = model.args
+                head_dim = getattr(args, "head_dim", None)
+                if head_dim is None:
+                    hs = getattr(args, "hidden_size", None)
+                    nh = getattr(args, "num_attention_heads", None)
+                    if hs is not None and nh is not None:
+                        head_dim = hs // nh
+                td = head_dim or 128
+            except AttributeError:
+                td = 128
+            prompt_cache = [
+                TurboQuantKVCache(bits=turbo_bits, head_dim=td)
+                for _ in range(num_layers)
+            ]
+        else:
+            prompt_cache = cache.make_prompt_cache(
+                model,
+                max_kv_size=max_kv_size,
+            )
 
     prompt_progress_callback = prompt_progress_callback or (lambda *_: None)
 
@@ -2081,6 +2109,7 @@ def main():
         kv_bits=args.kv_bits,
         kv_group_size=args.kv_group_size,
         quantized_kv_start=args.quantized_kv_start,
+        turbo_bits=args.turbo_bits,
         draft_model=draft_model,
         num_draft_tokens=args.num_draft_tokens,
     )
