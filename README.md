@@ -199,12 +199,64 @@ Face Space.
 `mlx-lm` has some tools to scale efficiently to long prompts and generations:
 
 - A rotating fixed-size key-value cache.
+- TurboQuant KV cache compression.
 - Prompt caching
 
 To use the rotating key-value cache pass the argument `--max-kv-size n` where
 `n` can be any integer. Smaller values like `512` will use very little RAM but
 result in worse quality. Larger values like `4096` or higher will use more RAM
 but have better quality.
+
+#### TurboQuant KV Cache
+
+TurboQuant implements [PolarQuant](https://arxiv.org/abs/2504.19874) (Google,
+ICLR 2026), a data-oblivious KV cache quantization scheme that achieves 3-5x
+memory compression with near-lossless quality. No calibration data is needed
+— it works with any model out of the box.
+
+To use it, pass `--turbo-bits` to `mlx_lm.generate`:
+
+```bash
+mlx_lm.generate --turbo-bits 4 --prompt "How tall is Mt Everest?"
+```
+
+Supported bit widths: `2`, `3`, `3.5`, `4` (fractional bits use channel-split
+— half the channels at the higher bit width, half at the lower). The
+recommended setting is `4` for maximum quality.
+
+**How it works:** Each KV vector is normalized, then rotated by a fixed random
+orthogonal matrix. After rotation, coordinates follow a known Gaussian
+distribution and are quantized using precomputed Lloyd-Max optimal scalar
+codebooks. The quantized indices are bit-packed into uint32 arrays for compact
+storage. On fetch, the cache dequantizes back to float for standard attention.
+
+**Quality benchmarks** (from the reference implementation on Apple Silicon):
+
+| Bits | Avg Cosine (d=128) | Memory Ratio | Top-1 Accuracy |
+|------|-------------------|--------------|----------------|
+| 4    | 0.997             | 3.8x         | 12/12          |
+| 3    | 0.988             | 4.6x         | 12/12          |
+
+You can also use TurboQuant from the Python API by passing `turbo_bits` to
+`generate` or `stream_generate`:
+
+```python
+from mlx_lm import load, generate
+
+model, tokenizer = load("mlx-community/Llama-3.2-3B-Instruct-4bit")
+response = generate(model, tokenizer, "Hello", turbo_bits=4)
+```
+
+Or create a `TurboQuantKVCache` directly:
+
+```python
+from mlx_lm.models.cache import TurboQuantKVCache
+
+num_layers = len(model.layers)
+head_dim = model.args.hidden_size // model.args.num_attention_heads
+cache = [TurboQuantKVCache(bits=4, head_dim=head_dim) for _ in range(num_layers)]
+logits = model(tokens, cache=cache)
+```
 
 Caching prompts can substantially speedup reusing the same long context with
 different queries. To cache a prompt use `mlx_lm.cache_prompt`. For example:

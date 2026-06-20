@@ -18,6 +18,7 @@ from mlx_lm.models.cache import (
     KVCache,
     QuantizedKVCache,
     RotatingKVCache,
+    TurboQuantKVCache,
     load_prompt_cache,
     make_prompt_cache,
     save_prompt_cache,
@@ -767,6 +768,89 @@ class TestPromptCache(unittest.TestCase):
         mask = create_attention_mask(h, c, window_size=4)
         expected = create_causal_mask(1, offset=32, window_size=4)
         self.assertTrue(mx.array_equal(mask, expected))
+
+
+class TestTurboQuantKVCache(unittest.TestCase):
+
+    def test_basic_roundtrip(self):
+        dim = 128
+        cache = TurboQuantKVCache(bits=4, head_dim=dim)
+        B, H, S = 1, 1, 16
+        keys = mx.random.normal(shape=(B, H, S, dim))
+        values = mx.random.normal(shape=(B, H, S, dim))
+        dk, dv = cache.update_and_fetch(keys, values)
+        self.assertEqual(dk.shape, keys.shape)
+        self.assertEqual(dv.shape, values.shape)
+        self.assertEqual(cache.offset, S)
+
+    def test_trim(self):
+        cache = TurboQuantKVCache(bits=4, head_dim=128)
+        k = mx.random.normal(shape=(1, 1, 20, 128))
+        v = mx.random.normal(shape=(1, 1, 20, 128))
+        cache.update_and_fetch(k, v)
+        self.assertTrue(cache.is_trimmable())
+        cache.trim(5)
+        self.assertEqual(cache.offset, 15)
+
+    def test_state_serialization(self):
+        cache = TurboQuantKVCache(bits=3, head_dim=64)
+        k = mx.random.normal(shape=(1, 1, 10, 64))
+        v = mx.random.normal(shape=(1, 1, 10, 64))
+        cache.update_and_fetch(k, v)
+        s = cache.state
+        ms = cache.meta_state
+        cache2 = TurboQuantKVCache(bits=3, head_dim=64)
+        cache2.state = s
+        cache2.meta_state = ms
+        self.assertEqual(cache2.offset, 10)
+
+    def test_growth(self):
+        cache = TurboQuantKVCache(bits=4, head_dim=128)
+        k = mx.random.normal(shape=(1, 1, 300, 128))
+        v = mx.random.normal(shape=(1, 1, 300, 128))
+        dk, dv = cache.update_and_fetch(k, v)
+        self.assertEqual(dk.shape[-2], 300)
+        self.assertGreaterEqual(cache._stored_capacity, 300)
+
+    def test_fractional_bits(self):
+        dim = 128
+        cache = TurboQuantKVCache(bits=3.5, head_dim=dim)
+        B, H, S = 1, 1, 8
+        keys = mx.random.normal(shape=(B, H, S, dim))
+        values = mx.random.normal(shape=(B, H, S, dim))
+        dk, dv = cache.update_and_fetch(keys, values)
+        self.assertEqual(dk.shape, keys.shape)
+        self.assertEqual(cache.offset, S)
+
+    def test_save_load(self):
+        dim = 128
+        cache = [TurboQuantKVCache(bits=4, head_dim=dim) for _ in range(4)]
+        for c in cache:
+            x = mx.random.uniform(shape=(1, 8, 10, dim))
+            c.update_and_fetch(x, x)
+        with tempfile.TemporaryDirectory() as td:
+            cache_file = os.path.join(td, "turbo_cache.safetensors")
+            save_prompt_cache(cache_file, cache)
+            loaded = load_prompt_cache(cache_file)
+        self.assertEqual(len(loaded), len(cache))
+        for orig, ld in zip(cache, loaded):
+            self.assertEqual(orig.offset, ld.offset)
+
+    def test_empty(self):
+        cache = TurboQuantKVCache(bits=4, head_dim=128)
+        self.assertTrue(cache.empty())
+        k = mx.random.normal(shape=(1, 1, 5, 128))
+        v = mx.random.normal(shape=(1, 1, 5, 128))
+        cache.update_and_fetch(k, v)
+        self.assertFalse(cache.empty())
+
+    def test_mask(self):
+        cache = TurboQuantKVCache(bits=4, head_dim=128)
+        k = mx.random.normal(shape=(1, 1, 10, 128))
+        v = mx.random.normal(shape=(1, 1, 10, 128))
+        cache.update_and_fetch(k, v)
+        mask = cache.make_mask(N=1, return_array=False, window_size=None)
+        self.assertIsNone(mask)
 
 
 if __name__ == "__main__":
